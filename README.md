@@ -1,7 +1,7 @@
 # Arena Emocji — aplikacja do quizów edukacyjnych
 
 **Autor: Arkadiusz Cebula**
-**Etap 2 — 17 listopada 2026**
+**Etap IV — 1 grudnia 2026**
 
 Repozytorium: https://github.com/placekkidos/arena-emocji
 
@@ -14,6 +14,16 @@ Rejestracja, logowanie hasłem i wylogowanie. Po zalogowaniu użytkownik może:
 3. Przeglądać historię własnych wyników, także po ponownym zalogowaniu.
 
 Aplikacja zawiera wspólny quiz startowy. Nie tworzy domyślnych kont ani haseł.
+
+## Rozbudowa w etapie IV
+
+- **Edycja własnego quizu:** zmiana tytułu, opisu, pytań i odpowiedzi przed pierwszym zapisanym wynikiem. Formularz wczytuje dotychczasowe dane, a po zapisie pokazuje potwierdzenie.
+- **Archiwizacja własnego quizu:** potwierdzona operacja przenosi quiz z aktywnej biblioteki do archiwum. Wyniki pozostają w historii; zarchiwizowanego quizu nie można edytować ani rozwiązywać.
+- **Reguła:** quizu z zapisanymi wynikami nie można edytować. Serwer odrzuca zapis z konkretnym komunikatem i zachowuje poprzednie dane.
+- Przed zapisem serwer sprawdza właściciela, sesję i CSRF. Numer wersji chroni przed nadpisaniem zmian z innej karty, a transakcja SQLite zapobiega konfliktowi edycji z zapisem wyniku.
+- Istniejąca baza jest automatycznie rozszerzana o pola `archived` i `revision`, bez usuwania danych.
+
+Opis i cztery wykonane testy ręczne: [etap IV](docs/ETAP-04.md).
 
 ## Uruchomienie
 
@@ -61,7 +71,7 @@ node --check static/app.js
 ```
 
 Node.js jest opcjonalny i służy tylko do sprawdzenia składni JavaScript.
-Wynik: **14 testów backendu zakończonych powodzeniem** (17.11.2026).
+Wynik: **20 testów backendu zakończonych powodzeniem** (01.12.2026), w tym 6 nowych scenariuszy dotyczących etapu IV.
 Testy używają tymczasowej bazy i niezależnych klientów HTTP.
 Scenariusze, zabezpieczenia i ograniczenia opisano w [raporcie etapu 2](docs/ETAP-02.md).
 

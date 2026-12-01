@@ -68,6 +68,12 @@ def initialize():
             total INTEGER NOT NULL, created_at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS results_user ON results(user_id, created_at);
         ''')
+        # Migracja istniejącej bazy bez usuwania quizów i wyników.
+        columns = {row['name'] for row in db.execute('PRAGMA table_info(quizzes)')}
+        if 'archived' not in columns:
+            db.execute('ALTER TABLE quizzes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+        if 'revision' not in columns:
+            db.execute('ALTER TABLE quizzes ADD COLUMN revision INTEGER NOT NULL DEFAULT 1')
         if not db.execute('SELECT 1 FROM quizzes WHERE owner_id IS NULL').fetchone():
             qid = db.execute('INSERT INTO quizzes(owner_id,title,description,created_at) VALUES(NULL,?,?,?)',
                              ('Bezpieczny start', 'Trzy pytania o bezpieczeństwo aplikacji webowych.', int(time.time()))).lastrowid
@@ -164,8 +170,8 @@ class Handler(BaseHTTPRequestHandler):
                     if path in assets:
                         name, content_type = assets[path]
                         return self.send((ROOT/'static'/name).read_bytes(), content_type=content_type+'; charset=utf-8')
-                    require(path in ('/login', '/register', '/quizy', '/dodaj', '/historia'), 'Nie znaleziono strony.', 404)
-                    if path in ('/quizy', '/dodaj', '/historia') and not session:
+                    require(path in ('/login', '/register', '/quizy', '/dodaj', '/historia', '/edytuj', '/archiwum'), 'Nie znaleziono strony.', 404)
+                    if path in ('/quizy', '/dodaj', '/historia', '/edytuj', '/archiwum') and not session:
                         return self.send(b'', 303, headers={'Location': '/login?reason=auth'})
                     if path in ('/login', '/register') and session:
                         return self.send(b'', 303, headers={'Location': '/quizy'})
@@ -208,12 +214,38 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute('DELETE FROM sessions WHERE token_hash=?', (session['token_hash'],))
                     db.commit()
                     return self.send({'ok': True}, headers={'Set-Cookie': self.cookie('', 0)})
-                if path == '/api/quizzes' and not post:
-                    rows = db.execute('''SELECT q.id,q.title,q.description,q.owner_id,COUNT(p.id) AS count
+                if path in ('/api/quizzes', '/api/archive') and not post:
+                    archived = int(path == '/api/archive')
+                    rows = db.execute('''SELECT q.id,q.title,q.description,q.owner_id,q.archived,q.revision,COUNT(p.id) AS count
                         FROM quizzes q JOIN questions p ON p.quiz_id=q.id
-                        WHERE q.owner_id IS NULL OR q.owner_id=? GROUP BY q.id ORDER BY q.id DESC''', (uid,)).fetchall()
+                        WHERE (q.owner_id IS NULL OR q.owner_id=?) AND q.archived=?
+                        GROUP BY q.id ORDER BY q.id DESC''', (uid,archived)).fetchall()
                     return self.send([dict(r) for r in rows])
-                if path == '/api/quizzes' and post:
+                management = re.fullmatch(r'/api/quizzes/([0-9]+)/(edit|archive)', path)
+                if management:
+                    if post:
+                        # Wspólna blokada z zapisem wyniku zapobiega edycji w trakcie rozwiązania.
+                        db.execute('BEGIN IMMEDIATE')
+                    qid = int(management[1])
+                    owned = db.execute('SELECT * FROM quizzes WHERE id=? AND owner_id=?', (qid,uid)).fetchone()
+                    require(owned is not None, 'Nie znaleziono własnego quizu.', 404)
+                    if management[2] == 'archive':
+                        require(post, 'Nieobsługiwana metoda.', 405)
+                        require(not owned['archived'], 'Ten quiz jest już w archiwum.', 409)
+                        db.execute('UPDATE quizzes SET archived=1 WHERE id=? AND owner_id=?', (qid,uid))
+                        db.commit()
+                        return self.send({'id':qid, 'message':'Quiz przeniesiono do archiwum. Historia wyników została zachowana.'})
+                    require(not owned['archived'], 'Nie można edytować zarchiwizowanego quizu.', 409)
+                    if not post:
+                        questions = db.execute('SELECT * FROM questions WHERE quiz_id=? ORDER BY id', (qid,)).fetchall()
+                        return self.send({'id':qid,'title':owned['title'],'description':owned['description'],
+                            'revision':owned['revision'], 'questions':[
+                                {'prompt':q['prompt'],'options':json.loads(q['options']),'correct':q['correct']} for q in questions]})
+                    require(not db.execute('SELECT 1 FROM results WHERE quiz_id=? LIMIT 1', (qid,)).fetchone(),
+                            'Nie można edytować quizu, który ma już zapisane wyniki. Możesz go zarchiwizować.', 409)
+                    require(type(data.get('revision')) is int and data['revision'] == owned['revision'],
+                            'Quiz został zmieniony w innej karcie. Odśwież formularz przed zapisem.', 409)
+                if post and (path == '/api/quizzes' or management):
                     title = text_field(data, 'title', 3, 80, 'Tytuł')
                     description = text_field(data, 'description', 0, 240, 'Opis')
                     questions = data.get('questions')
@@ -228,21 +260,31 @@ class Handler(BaseHTTPRequestHandler):
                         require(len(set(v.casefold() for v in options)) == 4, 'Odpowiedzi muszą się różnić.')
                         require(type(q.get('correct')) is int and 0 <= q['correct'] <= 3, 'Wybierz poprawną odpowiedź A–D.')
                         validated.append((prompt, json.dumps(options, ensure_ascii=False), q['correct']))
-                    qid = db.execute('INSERT INTO quizzes(owner_id,title,description,created_at) VALUES(?,?,?,?)',
-                                     (uid, title, description, int(time.time()))).lastrowid
+                    if management:
+                        db.execute('UPDATE quizzes SET title=?,description=?,revision=revision+1 WHERE id=? AND owner_id=?',
+                                   (title,description,qid,uid))
+                        db.execute('DELETE FROM questions WHERE quiz_id=?', (qid,))
+                    else:
+                        qid = db.execute('INSERT INTO quizzes(owner_id,title,description,created_at) VALUES(?,?,?,?)',
+                                         (uid, title, description, int(time.time()))).lastrowid
                     db.executemany('INSERT INTO questions(quiz_id,prompt,options,correct) VALUES(?,?,?,?)', [(qid,*q) for q in validated])
                     db.commit()
-                    return self.send({'id': qid}, 201)
+                    return self.send({'id': qid}, 200 if management else 201)
                 found = re.fullmatch(r'/api/quizzes/([0-9]+)(/submit)?', path)
                 if found:
+                    if post:
+                        db.execute('BEGIN IMMEDIATE')
                     qid = int(found[1])
                     quiz = db.execute('SELECT * FROM quizzes WHERE id=? AND (owner_id IS NULL OR owner_id=?)', (qid,uid)).fetchone()
                     require(quiz is not None, 'Nie znaleziono dostępnego quizu.', 404)
+                    require(not quiz['archived'], 'Quiz jest w archiwum. Nie można go już rozwiązywać.', 409)
                     questions = db.execute('SELECT * FROM questions WHERE quiz_id=? ORDER BY id', (qid,)).fetchall()
                     if not post and not found[2]:
-                        return self.send({'id':qid,'title':quiz['title'],'questions':[
+                        return self.send({'id':qid,'title':quiz['title'],'revision':quiz['revision'],'questions':[
                             {'id':q['id'],'prompt':q['prompt'],'options':json.loads(q['options'])} for q in questions]})
                     if post and found[2]:
+                        require(data.get('revision', 1) == quiz['revision'],
+                                'Treść quizu została zmieniona. Otwórz quiz ponownie przed rozwiązaniem.', 409)
                         answers = data.get('answers')
                         require(isinstance(answers, list) and len(answers)==len(questions), 'Odpowiedz na wszystkie pytania.')
                         require(all(type(a) is int and 0 <= a <= 3 for a in answers), 'Nieprawidłowy numer odpowiedzi.')
