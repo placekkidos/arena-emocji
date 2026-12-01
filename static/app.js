@@ -35,10 +35,26 @@ function authPage(register) {
     finally {button.disabled=false;}
   };
 }
-async function listQuizzes() {
-  const quizzes=await api('/api/quizzes');
+async function listQuizzes(archived=false) {
+  const quizzes=await api(archived?'/api/archive':'/api/quizzes');
+  if(archived){
+    main.innerHTML=heading('Twoje materiały','Archiwum quizów','Quizy w archiwum nie są dostępne do rozwiązywania. Wcześniejsze wyniki pozostają w historii.')+`<p class="success" id="archive-message" role="status">${new URLSearchParams(location.search).has('saved')?'Quiz przeniesiono do archiwum. Historia wyników została zachowana.':'Liczba zarchiwizowanych quizów: '+quizzes.length}</p><div class="grid">${quizzes.map(q=>`<article class="quiz-card"><span class="badge">ZARCHIWIZOWANY</span><h2>${esc(q.title)}</h2><p class="muted">${esc(q.description)}</p><p>Liczba pytań: ${q.count}</p><a href="/historia">Zobacz historię wyników</a></article>`).join('')}</div><p><a href="/quizy">Wróć do aktywnych quizów</a></p>`;
+    return;
+  }
   main.innerHTML=heading('Twoja przestrzeń','Biblioteka quizów','Rozwiąż quiz startowy lub dodaj własny zestaw pytań.')+`<div class="actions"><a class="button" href="/dodaj">+ Dodaj quiz</a><span class="muted">Zalogowano jako ${esc(me.username)}</span></div><br><div class="grid">${quizzes.map(q=>`<article class="quiz-card"><span class="badge">${q.owner_id===null?'QUIZ STARTOWY':'TWÓJ PRYWATNY QUIZ'}</span><h2>${esc(q.title)}</h2><p class="muted">${esc(q.description)}</p><span class="meta">Liczba pytań: ${q.count} · ABCD</span><button data-quiz="${q.id}">Rozwiąż quiz →</button></article>`).join('')}</div>`;
   main.querySelectorAll('[data-quiz]').forEach(button=>button.onclick=()=>solveQuiz(Number(button.dataset.quiz)).catch(showError));
+  if(new URLSearchParams(location.search).has('edited'))main.insertAdjacentHTML('afterbegin','<p class="success" role="status">Zmiany quizu zostały zapisane.</p>');
+  main.querySelectorAll('.quiz-card').forEach((card,i)=>{
+    const q=quizzes[i];if(q.owner_id===null)return;
+    const actions=document.createElement('div');actions.className='actions management';
+    actions.innerHTML=`<a class="button secondary" href="/edytuj?id=${q.id}">Edytuj</a><button type="button" class="secondary">Archiwizuj</button>`;
+    actions.querySelector('button').onclick=()=>{
+      actions.innerHTML='<p>Przenieść quiz do archiwum? Wyniki zostaną zachowane, a quiz nie będzie dostępny do rozwiązywania.</p><button type="button">Potwierdź archiwizację</button><button type="button" class="secondary">Anuluj</button>';
+      const buttons=actions.querySelectorAll('button');buttons[1].onclick=()=>listQuizzes().catch(showError);
+      buttons[0].onclick=async()=>{buttons[0].disabled=true;try{await api(`/api/quizzes/${q.id}/archive`,{});location.assign('/archiwum?saved=1');}catch(err){showError(err);buttons[0].disabled=false;}};
+    };
+    card.append(actions);
+  });
 }
 function showError(error) {
   const p=document.createElement('p');p.className='error';p.setAttribute('role','alert');p.textContent=error.message;main.prepend(p);
@@ -46,8 +62,22 @@ function showError(error) {
 function questionFields(index) {
   return `<fieldset data-question><legend>Pytanie ${index}</legend><label class="form-field">Treść pytania<input name="prompt" required minlength="3" maxlength="300"></label><div class="two-col">${['A','B','C','D'].map((letter,i)=>`<label class="form-field">Odpowiedź ${letter}<input name="option${i}" required maxlength="160"></label>`).join('')}</div><label class="form-field">Poprawna odpowiedź<select name="correct"><option value="0">A</option><option value="1">B</option><option value="2">C</option><option value="3">D</option></select></label></fieldset>`;
 }
-function createQuiz() {
+function createQuiz(edit=null) {
   main.innerHTML=heading('Własne materiały','Dodaj quiz','Quiz będzie widoczny tylko na Twoim koncie. Możesz dodać od 1 do 10 pytań.')+`<form class="panel narrow" id="quiz-form"><label class="form-field">Tytuł quizu<input name="title" required minlength="3" maxlength="80" placeholder="np. Podstawy sieci komputerowych"></label><label class="form-field">Opis<textarea name="description" maxlength="240" placeholder="Czego dotyczy ten quiz?"></textarea></label><div id="questions">${questionFields(1)}</div><p class="error" id="error" role="alert"></p><div class="actions"><button type="button" class="secondary" id="add-question">+ Kolejne pytanie</button><button type="submit">Zapisz quiz</button></div></form>`;
+  if(edit){
+    main.querySelector('h1').textContent='Edytuj quiz';
+    main.querySelector('.page-heading .muted').textContent='Zmień dane własnego quizu. Serwer odrzuci zapis, jeśli quiz ma już wyniki.';
+    const form=document.querySelector('#quiz-form');
+    form.elements.title.value=edit.title;form.elements.description.value=edit.description;
+    document.querySelector('#questions').innerHTML=edit.questions.map((_,i)=>questionFields(i+1)).join('');
+    form.querySelectorAll('[data-question]').forEach((field,i)=>{
+      const q=edit.questions[i];field.querySelector('[name=prompt]').value=q.prompt;
+      q.options.forEach((value,j)=>field.querySelector(`[name=option${j}]`).value=value);
+      field.querySelector('[name=correct]').value=String(q.correct);
+    });
+    form.querySelector('[type=submit]').textContent='Zapisz zmiany';
+    if(edit.questions.length>=10)document.querySelector('#add-question').disabled=true;
+  }
   document.querySelector('#add-question').onclick=e=>{
     const container=document.querySelector('#questions'), count=container.children.length;
     if(count<10) container.insertAdjacentHTML('beforeend', questionFields(count+1));
@@ -58,7 +88,8 @@ function createQuiz() {
     const data={title:form.elements.title.value.trim(),description:form.elements.description.value.trim(),questions:[...form.querySelectorAll('[data-question]')].map(q=>({prompt:q.querySelector('[name=prompt]').value.trim(),options:[0,1,2,3].map(i=>q.querySelector(`[name=option${i}]`).value.trim()),correct:Number(q.querySelector('[name=correct]').value)}))};
     if(data.title.length<3 || data.questions.some(q=>q.prompt.length<3 || q.options.some(o=>!o) || new Set(q.options.map(o=>o.toLowerCase())).size!==4)){error.textContent='Uzupełnij tytuł, pytania i cztery różne odpowiedzi.';return;}
     button.disabled=true;
-    try{await api('/api/quizzes',data);location.assign('/quizy');}catch(err){error.textContent=err.message;}finally{button.disabled=false;}
+    if(edit)data.revision=edit.revision;
+    try{await api(edit?`/api/quizzes/${edit.id}/edit`:'/api/quizzes',data);location.assign(edit?'/quizy?edited=1':'/quizy');}catch(err){error.textContent=err.message;error.scrollIntoView({block:'center'});}finally{button.disabled=false;}
   };
 }
 async function solveQuiz(id) {
@@ -67,7 +98,7 @@ async function solveQuiz(id) {
   document.querySelector('#answers').onsubmit=async e=>{
     e.preventDefault();const form=e.currentTarget, button=form.querySelector('button'), data=new FormData(form);button.disabled=true;
     try{
-      const result=await api(`/api/quizzes/${id}/submit`,{answers:quiz.questions.map((_,i)=>Number(data.get('q'+i)))});
+      const result=await api(`/api/quizzes/${id}/submit`,{revision:quiz.revision,answers:quiz.questions.map((_,i)=>Number(data.get('q'+i)))});
       main.innerHTML=heading('Ukończono quiz',esc(quiz.title),'Twój wynik został zapisany na koncie.')+`<section class="panel narrow"><span class="eyebrow">Poprawne odpowiedzi</span><p class="score">${result.score} / ${result.total}</p><p class="success" role="status">Wynik: ${Math.round(100*result.score/result.total)}%. Możesz go sprawdzić w historii.</p><div class="actions"><a class="button" href="/historia">Zobacz moje wyniki</a><a class="button secondary" href="/quizy">Wróć do quizów</a></div></section>`;
     }catch(err){document.querySelector('#error').textContent=err.message;button.disabled=false;}
   };
@@ -80,10 +111,10 @@ async function start() {
   const path=location.pathname;
   if(['/login','/register'].includes(path)){authPage(path==='/register');return;}
   me=await api('/api/me');
-  nav.innerHTML=[['/quizy','Quizy'],['/dodaj','Dodaj quiz'],['/historia','Moje wyniki']].map(([href,label])=>`<a href="${href}" ${href===path?'aria-current="page"':''}>${label}</a>`).join('')+'<button class="secondary" id="logout">Wyloguj się</button>';
+  nav.innerHTML=[['/quizy','Quizy'],['/dodaj','Dodaj quiz'],['/archiwum','Archiwum'],['/historia','Moje wyniki']].map(([href,label])=>`<a href="${href}" ${href===path?'aria-current="page"':''}>${label}</a>`).join('')+'<button class="secondary" id="logout">Wyloguj się</button>';
   document.querySelector('#logout').onclick=async()=>{try{await api('/api/logout',{});location.replace('/login');}catch(err){showError(err);}};
   document.title=({'/quizy':'Biblioteka quizów','/dodaj':'Dodaj quiz','/historia':'Moje wyniki'}[path]||'Quizy')+' · Arena Emocji';
-  if(path==='/dodaj')createQuiz();else if(path==='/historia')await historyPage();else await listQuizzes();
+  if(path==='/edytuj')createQuiz(await api(`/api/quizzes/${new URLSearchParams(location.search).get('id')}/edit`));else if(path==='/archiwum')await listQuizzes(true);else if(path==='/dodaj')createQuiz();else if(path==='/historia')await historyPage();else await listQuizzes();
 }
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
 start().catch(showError);
