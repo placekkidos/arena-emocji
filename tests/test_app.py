@@ -108,7 +108,7 @@ class ArenaTests(unittest.TestCase):
         self.assertEqual(Client(self.base).call('/api/me',headers={'Cookie':'arena_session='+token})[0],401)
 
     def test_private_pages_redirect_and_api_denies_anonymous(self):
-        for path in ['/quizy','/dodaj','/historia']:
+        for path in ['/quizy','/dodaj','/historia','/edytuj?id=1','/archiwum']:
             status,html,_ = self.client.call(path)
             self.assertEqual(status,200)  # urllib follows the 303 to /login.
             self.assertIn(b'Arena Emocji',html)
@@ -191,6 +191,78 @@ class ArenaTests(unittest.TestCase):
         _,_,headers=self.client.call('/login')
         self.assertEqual(headers['Cache-Control'],'no-store')
         self.assertIn("script-src 'self'",headers['Content-Security-Policy'])
+
+    def own_quiz(self):
+        self.client.register()
+        return self.client.call('/api/quizzes',self.quiz_data())[1]['id']
+
+    def test_edit_persists_and_rejects_stale_form_and_solution(self):
+        qid=self.own_quiz()
+        data=self.client.call(f'/api/quizzes/{qid}/edit')[1]
+        data['title']='Poprawiony quiz';data['questions'][0]['correct']=2
+        self.assertEqual(self.client.call(f'/api/quizzes/{qid}/edit',data)[0],200)
+        saved=self.client.call(f'/api/quizzes/{qid}/edit')[1]
+        self.assertEqual((saved['title'],saved['questions'][0]['correct'],saved['revision']),('Poprawiony quiz',2,2))
+        self.assertEqual(self.client.call(f'/api/quizzes/{qid}/edit',data)[0],409)
+        self.assertEqual(self.client.call(f'/api/quizzes/{qid}/submit',{'answers':[3],'revision':1})[0],409)
+        self.assertEqual(self.client.call(f'/api/quizzes/{qid}/submit',{'answers':[2],'revision':2})[1]['score'],1)
+
+    def test_solved_quiz_cannot_be_edited_and_data_stays_intact(self):
+        qid=self.own_quiz()
+        before=self.client.call(f'/api/quizzes/{qid}/edit')[1]
+        self.client.call(f'/api/quizzes/{qid}/submit',{'answers':[3]})
+        data={**before,'title':'Niedozwolona zmiana'}
+        status,body,_=self.client.call(f'/api/quizzes/{qid}/edit',data)
+        self.assertEqual(status,409);self.assertIn('zapisane wyniki',body['error'])
+        self.assertEqual(self.client.call(f'/api/quizzes/{qid}/edit')[1],before)
+        self.assertEqual(self.client.call('/api/history')[1][0]['title'],before['title'])
+
+    def test_archive_persists_keeps_history_and_blocks_operations(self):
+        qid=self.own_quiz()
+        self.client.call(f'/api/quizzes/{qid}/submit',{'answers':[3]})
+        before=self.client.call('/api/history')[1]
+        self.assertEqual(self.client.call(f'/api/quizzes/{qid}/archive',{})[0],200)
+        self.assertNotIn(qid,[q['id'] for q in self.client.call('/api/quizzes')[1]])
+        self.assertIn(qid,[q['id'] for q in self.client.call('/api/archive')[1]])
+        self.assertEqual(self.client.call('/api/history')[1],before)
+        for path,data in [(f'/api/quizzes/{qid}',None),(f'/api/quizzes/{qid}/submit',{'answers':[3]}),
+                          (f'/api/quizzes/{qid}/edit',{}),(f'/api/quizzes/{qid}/archive',{})]:
+            self.assertEqual(self.client.call(path,data)[0],409)
+        self.assertEqual(self.client.call('/api/history')[1],before)
+
+    def test_management_requires_owner_session_and_csrf(self):
+        qid=self.own_quiz()
+        other=Client(self.base);other.register('UczenB')
+        for action in ['edit','archive']:
+            path=f'/api/quizzes/{qid}/{action}'
+            self.assertEqual(other.call(path,{})[0],404)
+            self.assertEqual(Client(self.base).call(path,{})[0],401)
+            self.assertEqual(self.client.call(path,{},csrf=False)[0],403)
+            self.assertEqual(self.client.call(path,{},headers={'Origin':'https://evil.example'})[0],403)
+            self.assertEqual(self.client.call(f'/api/quizzes/1/{action}',{})[0],404)
+        self.assertEqual(other.call(f'/api/quizzes/{qid}/edit')[0],404)
+        self.assertEqual(other.call('/api/archive')[1],[])
+
+    def test_invalid_edit_rolls_back_all_fields(self):
+        qid=self.own_quiz()
+        before=self.client.call(f'/api/quizzes/{qid}/edit')[1]
+        data=json.loads(json.dumps(before));data['title']='Nie zapisuj tego'
+        data['questions'][0]['options']=['tak']*4
+        self.assertEqual(self.client.call(f'/api/quizzes/{qid}/edit',data)[0],400)
+        self.assertEqual(self.client.call(f'/api/quizzes/{qid}/edit')[1],before)
+
+    def test_migration_preserves_existing_quiz_and_result(self):
+        qid=self.own_quiz()
+        self.client.call(f'/api/quizzes/{qid}/submit',{'answers':[3]})
+        before=self.client.call('/api/history')[1]
+        with app.database() as db:
+            db.execute('ALTER TABLE quizzes DROP COLUMN archived')
+            db.execute('ALTER TABLE quizzes DROP COLUMN revision')
+        app.initialize();app.initialize()
+        self.assertEqual(self.client.call('/api/history')[1],before)
+        quiz=self.client.call(f'/api/quizzes/{qid}/edit')[1]
+        self.assertEqual(quiz['revision'],1)
+        self.assertIn(qid,[q['id'] for q in self.client.call('/api/quizzes')[1]])
 
 
 if __name__=='__main__':
